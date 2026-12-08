@@ -6,6 +6,10 @@ blueprint:
     that you need to install.
 
     It also requires a template sensor with the uptime of your Awtrix device in seconds. See 'Last reported helper' field for more information.
+
+    Written for AWTRIX NG: it pushes the app to `<prefix>/cmd/apps/pushed/solar_power`,
+    with the prefix read from the device's "MQTT prefix" sensor (Home Assistant
+    discovery must be on). AWTRIX 3 devices are no longer supported.
     [Based off this blueprint](https://flows.blueforcer.de/flow/qRWNolZn5X4w)
   domain: automation
   input:
@@ -17,7 +21,7 @@ blueprint:
           filter:
           - integration: mqtt
             manufacturer: Blueforcer
-            model: AWTRIX 3
+            model: AWTRIX NG
           multiple: true
     awtrix_last_reported:
       name: Last reported helper
@@ -119,11 +123,20 @@ blueprint:
 mode: single
 variables:
   device_ids: !input awtrix
-  devices_topics: "{%- macro get_device_topic(device_id) %} {{ states((device_entities(device_id)
-    | select('search','device_topic') | list)[0]) }} {%- endmacro %}\n{%- set ns =
-    namespace(devices=[]) %} {%- for device_id in device_ids %}\n  {%- set device=get_device_topic(device_id)|replace('
-    ','') %}\n  {% set ns.devices = ns.devices + [ device ~ '/custom/solar_power']
-    %}\n{%- endfor %} {{ ns.devices }}"
+  # AWTRIX NG reads commands only under <prefix>/cmd/, and the prefix is a
+  # device setting (the MAC when left empty), not the device name. The device
+  # publishes it to Home Assistant as its "MQTT prefix" sensor. A device whose
+  # prefix is not known yet is skipped rather than sent to a wrong topic.
+  devices_topics: >-
+    {%- set ns = namespace(topics=[]) -%}
+    {%- for device_id in device_ids -%}
+      {%- set found = device_entities(device_id) | select('search', '_mqtt_prefix$') | list -%}
+      {%- set prefix = states(found[0]) if found else '' -%}
+      {%- if prefix not in ['', 'unknown', 'unavailable'] -%}
+        {%- set ns.topics = ns.topics + [prefix ~ '/cmd/apps/pushed/solar_power'] -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{ ns.topics }}
   power_sensor: !input power_source
   # states[x].state throws "'None' has no attribute 'state'" when the chosen
   # power sensor does not exist (renamed/removed) - and this runs every 2
@@ -142,7 +155,9 @@ variables:
     / 1000) | round(1)}} kWh{%- else %}{{power_level | round(0)}} kWh{%- endif %}'
   skip_if_zero_watts: !input skip_if_zero_watts
   skip_during_night_hours: !input skip_during_night_hours
-  payload: '{"icon":"{{ power_level_icon }}", "text": "{{ power_level_text }}",  "color":
+  # AWTRIX NG names the text colour textColor (AWTRIX 3: color) and refuses
+  # unknown keys with a 422, so the old key would drop the whole app.
+  payload: '{"icon": "{{ power_level_icon }}", "text": "{{ power_level_text }}", "textColor":
     "{{ power_level_color }}"}'
   night_start: !input night_starts_after_time
   night_end: !input night_ends_after_time
