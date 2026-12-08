@@ -9,6 +9,10 @@ blueprint:
     You can find all the icons [here](https://github.com/t3kmor/AWTRIXDeviceBatteryMonitor/tree/main/icons/).
 
     Requires a template sensor with the uptime of your Awtrix device in seconds (see *Last reported helper*).
+
+    Written for AWTRIX NG: it pushes the app to `<prefix>/cmd/apps/pushed/<app name>`,
+    with the prefix read from the device's "MQTT prefix" sensor (Home Assistant
+    discovery must be on). AWTRIX 3 devices are no longer supported.
     Based on [this blueprint](https://flows.blueforcer.de/flow/XBJpOq0Zorzw).
   domain: automation
   input:
@@ -26,7 +30,7 @@ blueprint:
           filter:
             - integration: mqtt
               manufacturer: Blueforcer
-              model: AWTRIX 3
+              model: AWTRIX NG
     awtrix_last_reported:
       name: Last reported helper
       description: Template sensor that reports the uptime of your Awtrix in seconds.
@@ -43,7 +47,9 @@ blueprint:
             - domain: light
     app_name:
       name: AWTRIX Application name
-      description: Unique name for this custom app in AWTRIX MQTT.
+      description: >
+        Unique name for this pushed app in AWTRIX MQTT.
+        Letters, digits, '_' and '-' only, at most 32 characters (AWTRIX NG refuses anything else).
       selector:
         text:
       default: multi_battery
@@ -131,12 +137,13 @@ variables:
   device_id: !input awtrix
   debug: !input enable_debug
   app: !input app_name
-  awtrix: >
-    {% if device_attr(device_id, 'name_by_user') is not none %}
-      {{ device_attr(device_id, 'name_by_user') }}
-    {% else %}
-      {{ device_attr(device_id, 'name') }}
-    {% endif %}
+  # AWTRIX NG reads commands only under <prefix>/cmd/, and the prefix is a
+  # device setting (the MAC when left empty), not the device name. The device
+  # publishes it to Home Assistant as its "MQTT prefix" sensor.
+  prefix: >-
+    {%- set found = device_entities(device_id) | select('search', '_mqtt_prefix$') | list -%}
+    {{ states(found[0]) if found else '' }}
+  topic: "{{ prefix }}/cmd/apps/pushed/{{ app }}"
   devices: !input devices
   battery_level: !input battery_level
   labels_raw: !input labels
@@ -158,14 +165,19 @@ variables:
         {%- set ns.text = ns.text + [txt] -%}
       {%- endif -%}
     {%- endfor -%}
-    {
-      "icon":"battery",
-      "text":"{{ ns.text | join('  |  ') }}",
-      "pushIcon":{{push_icon}},
-      "duration":{{duration_on}},
-      "textCase":{{text_case}},
-      "scrollSpeed":{{scroll_speed}}
-    }
+    {#- The inputs keep their AWTRIX 3 values (0/1/2, seconds) so existing
+        automations stay valid; AWTRIX NG wants names and milliseconds, and
+        refuses unknown keys with a 422. to_json escapes quotes in labels. -#}
+    {%- set icon_modes = {'0': 'fixed', '1': 'pushOnce', '2': 'push'} -%}
+    {%- set text_cases = {'0': 'inherit', '1': 'upper', '2': 'asTyped'} -%}
+    {{ {
+      'icon': 'battery',
+      'text': ns.text | join('  |  '),
+      'iconMode': icon_modes.get(push_icon | string, 'fixed'),
+      'durationMs': (duration_on | int(6)) * 1000,
+      'textCase': text_cases.get(text_case | string, 'inherit'),
+      'scroll': {'speed': scroll_speed | int(100)}
+    } | to_json }}
 
 trigger:
   - platform: time_pattern
@@ -178,6 +190,9 @@ condition:
   - condition: state
     entity_id: !input awtrix_matrix_entity
     state: 'on'
+  # Skip rather than publish to a wrong topic while the prefix is not known.
+  - condition: template
+    value_template: "{{ prefix not in ['', 'unknown', 'unavailable'] }}"
   - condition: template
     value_template: >
       {% set battery_threshold = battery_level | int %}
@@ -202,17 +217,19 @@ action:
           title: "AWTRIX Battery Debug"
           message: "{{payload}}"
     else:
+      # Not retained: AWTRIX NG would replay a retained command on every
+      # reconnect. An empty object deletes the pushed app.
       - service: mqtt.publish
         data:
           qos: 0
-          retain: true
-          topic: "{{awtrix}}/custom/{{app}}"
-          payload: "{{payload}}"
+          retain: false
+          topic: "{{ topic }}"
+          payload: "{{ payload }}"
       - delay:
-          seconds: "{{duration_on}}"
+          seconds: "{{ duration_on }}"
       - service: mqtt.publish
         data:
           qos: 0
-          retain: true
-          topic: "{{awtrix}}/custom/{{app}}"
+          retain: false
+          topic: "{{ topic }}"
           payload: "{}"
